@@ -6,11 +6,11 @@ from aegis.models import VulnerabilityFinding
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
 TOOL_NAME = "Aegis Adversarial Vulnerability Repair Agent"
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 
 
 def to_sarif_dict(findings: Sequence[VulnerabilityFinding]) -> Dict[str, Any]:
-    """Serializes findings into a deterministic SARIF 2.1.0 document for GitHub Code Scanning."""
+    """Serializes findings (including taint codeFlows) into deterministic SARIF 2.1.0."""
     rules_by_id: Dict[str, Dict[str, Any]] = {}
     results: List[Dict[str, Any]] = []
 
@@ -28,30 +28,58 @@ def to_sarif_dict(findings: Sequence[VulnerabilityFinding]) -> Dict[str, Any]:
                 },
             }
 
-        results.append(
-            {
-                "ruleId": finding.rule_id,
-                "level": finding.severity.to_sarif_level(),
-                "message": {
-                    "text": f"[{finding.cwe_id}] {finding.description} Remediation: {finding.remediation}"
-                },
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": finding.file_path},
-                            "region": {
-                                "startLine": finding.line,
-                                "startColumn": finding.col,
-                                "endLine": finding.end_line,
-                            },
-                        }
+        result_entry: Dict[str, Any] = {
+            "ruleId": finding.rule_id,
+            "level": finding.severity.to_sarif_level(),
+            "message": {
+                "text": f"[{finding.cwe_id}] {finding.description} Remediation: {finding.remediation}"
+            },
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": finding.file_path},
+                        "region": {
+                            "startLine": finding.line,
+                            "startColumn": finding.col,
+                            "endLine": finding.end_line,
+                        },
                     }
-                ],
-                "partialFingerprints": {
-                    "primaryLocationLineHash": finding.fingerprint,
-                },
-            }
-        )
+                }
+            ],
+            "partialFingerprints": {
+                "primaryLocationLineHash": finding.fingerprint,
+            },
+            "properties": {
+                "tainted": finding.is_tainted,
+            },
+        }
+
+        if finding.taint_trace:
+            result_entry["codeFlows"] = [
+                {
+                    "threadFlows": [
+                        {
+                            "locations": [
+                                {
+                                    "location": {
+                                        "physicalLocation": {
+                                            "artifactLocation": {"uri": finding.file_path},
+                                            "region": {
+                                                "startLine": step.line,
+                                                "startColumn": step.col,
+                                            },
+                                        },
+                                        "message": {"text": step.message},
+                                    }
+                                }
+                                for step in finding.taint_trace
+                            ]
+                        }
+                    ]
+                }
+            ]
+
+        results.append(result_entry)
 
     return {
         "$schema": SARIF_SCHEMA_URI,

@@ -11,13 +11,18 @@ from aegis.scanner import ASTSecurityScanner
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Stage 1 AST Security Scanner",
+        description="Aegis Adversarial Vulnerability Repair Agent — AST & Taint Security Scanner",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     scan_cmd = sub.add_parser("scan", help="Scan a Python file or directory for vulnerabilities.")
     scan_cmd.add_argument("target", type=Path, help="Path to Python file or directory.")
     scan_cmd.add_argument("--sarif", type=Path, default=None, help="Optional SARIF 2.1.0 output file path.")
+    scan_cmd.add_argument(
+        "--show-trace",
+        action="store_true",
+        help="Print source-to-sink taint propagation steps for tainted findings.",
+    )
     scan_cmd.add_argument(
         "--fail-on-high",
         action="store_true",
@@ -32,10 +37,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         scanner = ASTSecurityScanner()
         findings, files_scanned = scanner.scan_path(args.target)
+        tainted_count = sum(1 for f in findings if f.is_tainted)
 
-        print(f"Aegis AST Scan | Files: {files_scanned} | Findings: {len(findings)}")
+        print(f"Aegis Scan | Files: {files_scanned} | Findings: {len(findings)} (Taint-Proven: {tainted_count})")
         for f in findings:
-            print(f"  [{f.severity.value:<8}] {f.rule_id} ({f.cwe_id}) {f.file_path}:{f.line}:{f.col} -> {f.title}")
+            tag = f"TAINT:{len(f.taint_trace)} steps" if f.is_tainted else "STATIC"
+            print(f"  [{f.severity.value:<8}] [{tag:<13}] {f.rule_id} ({f.cwe_id}) {f.file_path}:{f.line}:{f.col} -> {f.title}")
+            if args.show_trace and f.taint_trace:
+                for step in f.taint_trace:
+                    print(f"      -> line {step.line}: {step.message}")
 
         if args.sarif is not None:
             out = write_sarif(findings, args.sarif)

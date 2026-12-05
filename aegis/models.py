@@ -1,6 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 from enum import Enum
+from typing import Tuple
 
 
 class Severity(str, Enum):
@@ -18,6 +19,13 @@ class Severity(str, Enum):
 
 
 @dataclass(frozen=True)
+class TaintStep:
+    line: int
+    col: int
+    message: str
+
+
+@dataclass(frozen=True)
 class VulnerabilityFinding:
     rule_id: str
     cwe_id: str
@@ -32,6 +40,8 @@ class VulnerabilityFinding:
     description: str
     remediation: str
     fingerprint: str
+    is_tainted: bool = False
+    taint_trace: Tuple[TaintStep, ...] = ()
 
     @staticmethod
     def compute_fingerprint(rule_id: str, file_path: str, sink: str, code_snippet: str) -> str:
