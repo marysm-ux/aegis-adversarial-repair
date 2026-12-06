@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Taint Engine & SARIF Verification
+    name: Pytest, Taint, Call Graph & Slicer Verification
     runs-on: ubuntu-latest
 
     steps:
@@ -31,8 +31,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (12 tests)
+      - name: Run pytest suite (18 tests)
         run: pytest -v
 
       - name: Verify CLI taint traces & SARIF 2.1.0 codeFlows
         run: python -m aegis.cli scan benchmarks/vulnerable_samples --show-trace --sarif reports/benchmark.sarif
+
+      - name: Verify CLI call-graph cycles & ASI01 slice sanitization
+        run: python -m aegis.cli slice benchmarks/vulnerable_samples/prompt_injection_sample.py --json-out reports/slices.json
