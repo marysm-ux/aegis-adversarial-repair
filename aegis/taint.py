@@ -1,7 +1,8 @@
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
+from aegis.callgraph import CallGraphBuilder
 from aegis.models import Severity, TaintStep, VulnerabilityFinding
 
 UNIVERSAL_SANITIZERS = frozenset({"int", "float", "bool", "len", "uuid.UUID"})
@@ -61,20 +62,37 @@ PICKLE_SINKS = frozenset(
 
 
 @dataclass(frozen=True)
+class SinkContract:
+    rule_id: str
+    cwe_id: str
+    title: str
+    severity: Severity
+    sink: str
+    description: str
+    remediation: str
+    line: int
+
+
+@dataclass(frozen=True)
+class FunctionSummary:
+    qualname: str
+    param_names: Tuple[str, ...]
+    return_param_sanitizers: Dict[int, FrozenSet[str]] = field(default_factory=dict)
+    returns_external_source: Optional[str] = None
+    external_return_sanitizers: FrozenSet[str] = frozenset()
+    sink_params: Dict[int, Tuple[SinkContract, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class TaintState:
     source: str
     trace: Tuple[TaintStep, ...]
     sanitized_for: FrozenSet[str] = frozenset()
+    origin_params: FrozenSet[int] = frozenset()
+    has_external: bool = False
 
     def is_tainted_for(self, cwe_id: str) -> bool:
         return "ALL" not in self.sanitized_for and cwe_id not in self.sanitized_for
-
-    def extend(self, step: TaintStep) -> "TaintState":
-        return TaintState(
-            source=self.source,
-            trace=self.trace + (step,),
-            sanitized_for=self.sanitized_for,
-        )
 
     def sanitize(self, cwes: FrozenSet[str], step: Optional[TaintStep] = None) -> "TaintState":
         new_trace = self.trace + (step,) if step is not None else self.trace
@@ -82,14 +100,16 @@ class TaintState:
             source=self.source,
             trace=new_trace,
             sanitized_for=self.sanitized_for | cwes,
+            origin_params=self.origin_params,
+            has_external=self.has_external,
         )
 
 
 def _merge_envs(env_a: Dict[str, TaintState], env_b: Dict[str, TaintState]) -> Dict[str, TaintState]:
     """
-    Sound branch-join for intraprocedural taint:
-    - If a variable is tainted on either branch, it remains tainted after the merge.
-    - If tainted on both branches, only sanitizers applied on BOTH branches survive.
+    Sound branch-join:
+    - Taint on either branch remains tainted after merge.
+    - Only sanitizers applied on BOTH branches survive.
     """
     merged: Dict[str, TaintState] = {}
     for var in set(env_a) | set(env_b):
@@ -101,6 +121,8 @@ def _merge_envs(env_a: Dict[str, TaintState], env_b: Dict[str, TaintState]) -> D
                 source=sa.source,
                 trace=sa.trace,
                 sanitized_for=sa.sanitized_for & sb.sanitized_for,
+                origin_params=sa.origin_params | sb.origin_params,
+                has_external=sa.has_external or sb.has_external,
             )
         elif in_a:
             merged[var] = env_a[var]
@@ -113,20 +135,150 @@ def _block_always_exits(stmts: Sequence[ast.stmt]) -> bool:
     return any(isinstance(stmt, (ast.Return, ast.Raise)) for stmt in stmts)
 
 
-class IntraproceduralTaintAnalyzer:
-    """Tracks source-to-sink dataflow and CWE-aware sanitizers within Python scopes."""
+def _extract_param_names(func: ast.AST, is_method: bool) -> Tuple[str, ...]:
+    assert isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef))
+    all_args = list(func.args.posonlyargs) + list(func.args.args) + list(func.args.kwonlyargs)
+    if func.args.vararg is not None:
+        all_args.append(func.args.vararg)
+    if func.args.kwarg is not None:
+        all_args.append(func.args.kwarg)
+    names: List[str] = []
+    for idx, arg in enumerate(all_args):
+        if is_method and idx == 0 and arg.arg in {"self", "cls"}:
+            continue
+        names.append(arg.arg)
+    return tuple(names)
+
+
+def _bind_call_args(call: ast.Call, param_names: Tuple[str, ...]) -> Dict[int, ast.AST]:
+    bound: Dict[int, ast.AST] = {}
+    for idx, arg in enumerate(call.args):
+        if idx < len(param_names):
+            bound[idx] = arg
+    name_to_idx = {name: idx for idx, name in enumerate(param_names)}
+    for kw in call.keywords:
+        if kw.arg is not None and kw.arg in name_to_idx:
+            bound[name_to_idx[kw.arg]] = kw.value
+    return bound
+
+
+class InterproceduralTaintAnalyzer:
+    """
+    Two-phase interprocedural taint engine:
+    1. Computes per-function taint/sanitizer/sink summaries bottom-up over Tarjan SCCs.
+    2. Propagates cross-function sources, sanitizers, and wrapper sinks during final scan.
+    """
 
     def __init__(self, source_lines: Sequence[str], rel_path: str) -> None:
         self.source_lines = source_lines
         self.rel_path = rel_path
         self.imports: Dict[str, str] = {}
+        self.summaries: Dict[str, FunctionSummary] = {}
         self.findings: List[VulnerabilityFinding] = []
+
+        self._record_findings: bool = True
+        self._current_class: Optional[str] = None
+        self._return_samples: List[List[TaintState]] = []
+        self._collected_sink_params: Dict[int, List[SinkContract]] = {}
 
     def analyze(self, tree: ast.Module) -> List[VulnerabilityFinding]:
         self._collect_imports(tree)
-        module_env: Dict[str, TaintState] = {}
-        self._analyze_block(tree.body, module_env)
+        self._build_summaries(tree)
+
+        self.findings = []
+        self._record_findings = True
+        self._current_class = None
+        self._analyze_block(tree.body, {})
         return self.findings
+
+    def _build_summaries(self, tree: ast.Module) -> None:
+        cg = CallGraphBuilder().build_from_ast(tree)
+        self.summaries = {}
+
+        # Bottom-up traversal over Tarjan SCCs (callees summarized before callers)
+        for scc in cg.sccs:
+            is_cyclic = len(scc) > 1 or (len(scc) == 1 and scc[0] in cg.edges.get(scc[0], ()))
+            max_passes = 3 if is_cyclic else 1
+
+            for _ in range(max_passes):
+                changed = False
+                for qualname in scc:
+                    sym = cg.functions[qualname]
+                    class_name = qualname.split(".", 1)[0] if "." in qualname else None
+                    new_summary = self._summarize_function(qualname, sym.ast_node, class_name)
+                    if self.summaries.get(qualname) != new_summary:
+                        self.summaries[qualname] = new_summary
+                        changed = True
+                if not changed:
+                    break
+
+    def _summarize_function(
+        self,
+        qualname: str,
+        func: ast.AST,
+        class_name: Optional[str],
+    ) -> FunctionSummary:
+        assert isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef))
+        is_method = class_name is not None
+        param_names = _extract_param_names(func, is_method=is_method)
+
+        env: Dict[str, TaintState] = {}
+        for idx, pname in enumerate(param_names):
+            step = TaintStep(
+                line=func.lineno,
+                col=func.col_offset + 1,
+                message=f"Taint source: parameter '{pname}' in {qualname}()",
+            )
+            env[pname] = TaintState(
+                source=f"param:{pname}",
+                trace=(step,),
+                origin_params=frozenset({idx}),
+                has_external=False,
+            )
+
+        self._record_findings = False
+        self._current_class = class_name
+        self._return_samples = []
+        self._collected_sink_params = {}
+        self._analyze_block(func.body, env)
+
+        param_san: Dict[int, FrozenSet[str]] = {}
+        ext_source: Optional[str] = None
+        ext_san: FrozenSet[str] = frozenset()
+
+        for sample_states in self._return_samples:
+            for st in sample_states:
+                for p_idx in st.origin_params:
+                    if p_idx not in param_san:
+                        param_san[p_idx] = st.sanitized_for
+                    else:
+                        param_san[p_idx] = param_san[p_idx] & st.sanitized_for
+                if st.has_external:
+                    if ext_source is None:
+                        ext_source = st.source
+                        ext_san = st.sanitized_for
+                    else:
+                        ext_san = ext_san & st.sanitized_for
+
+        dedup_sinks: Dict[int, Tuple[SinkContract, ...]] = {}
+        for p_idx, contracts in self._collected_sink_params.items():
+            seen = set()
+            ordered: List[SinkContract] = []
+            for c in contracts:
+                key = (c.rule_id, c.cwe_id, c.sink)
+                if key not in seen:
+                    seen.add(key)
+                    ordered.append(c)
+            dedup_sinks[p_idx] = tuple(ordered)
+
+        return FunctionSummary(
+            qualname=qualname,
+            param_names=param_names,
+            return_param_sanitizers=param_san,
+            returns_external_source=ext_source,
+            external_return_sanitizers=ext_san,
+            sink_params=dedup_sinks,
+        )
 
     def _collect_imports(self, tree: ast.AST) -> None:
         for node in ast.walk(tree):
@@ -143,36 +295,43 @@ class IntraproceduralTaintAnalyzer:
         self,
         func: ast.AST,
         enclosing_env: Dict[str, TaintState],
-        is_method: bool = False,
+        class_name: Optional[str] = None,
     ) -> None:
         assert isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef))
+        is_method = class_name is not None
+        param_names = _extract_param_names(func, is_method=is_method)
         env: Dict[str, TaintState] = dict(enclosing_env)
-        all_args = list(func.args.posonlyargs) + list(func.args.args) + list(func.args.kwonlyargs)
-        if func.args.vararg is not None:
-            all_args.append(func.args.vararg)
-        if func.args.kwarg is not None:
-            all_args.append(func.args.kwarg)
 
-        for idx, arg in enumerate(all_args):
-            if is_method and idx == 0 and arg.arg in {"self", "cls"}:
-                continue
+        for idx, pname in enumerate(param_names):
             step = TaintStep(
-                line=getattr(arg, "lineno", func.lineno),
-                col=getattr(arg, "col_offset", func.col_offset) + 1,
-                message=f"Taint source: parameter '{arg.arg}' in {func.name}()",
+                line=func.lineno,
+                col=func.col_offset + 1,
+                message=f"Taint source: parameter '{pname}' in {func.name}()",
             )
-            env[arg.arg] = TaintState(source=f"param:{arg.arg}", trace=(step,))
+            env[pname] = TaintState(
+                source=f"param:{pname}",
+                trace=(step,),
+                origin_params=frozenset({idx}),
+                has_external=False,
+            )
 
-        self._analyze_block(func.body, env)
+        prev_class = self._current_class
+        self._current_class = class_name
+        try:
+            self._analyze_block(func.body, env)
+        finally:
+            self._current_class = prev_class
 
     def _analyze_block(self, stmts: Sequence[ast.stmt], env: Dict[str, TaintState]) -> Dict[str, TaintState]:
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._analyze_function(stmt, env, is_method=False)
+                if self._record_findings:
+                    self._analyze_function(stmt, env, class_name=None)
             elif isinstance(stmt, ast.ClassDef):
-                for item in stmt.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        self._analyze_function(item, env, is_method=True)
+                if self._record_findings:
+                    for item in stmt.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            self._analyze_function(item, env, class_name=stmt.name)
             elif isinstance(stmt, ast.Assign):
                 self._scan_expr_sinks(stmt.value, env)
                 rhs_states = self._eval_expr_taint(stmt.value, env)
@@ -195,6 +354,8 @@ class IntraproceduralTaintAnalyzer:
                 self._scan_expr_sinks(stmt.value, env)
             elif isinstance(stmt, ast.Return):
                 self._scan_expr_sinks(stmt.value, env)
+                if not self._record_findings and stmt.value is not None:
+                    self._return_samples.append(self._eval_expr_taint(stmt.value, env))
             elif isinstance(stmt, ast.Raise):
                 self._scan_expr_sinks(stmt.exc, env)
             elif isinstance(stmt, ast.Assert):
@@ -269,7 +430,6 @@ class IntraproceduralTaintAnalyzer:
         return env
 
     def _extract_path_guard(self, test: ast.AST) -> Optional[Tuple[str, bool]]:
-        """Detects `target.is_relative_to(base)` or `not target.is_relative_to(base)` guards."""
         is_negated = False
         expr = test
         if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
@@ -314,11 +474,17 @@ class IntraproceduralTaintAnalyzer:
             env.pop(var_name, None)
             return
         combined_sanitized = states[0].sanitized_for
+        combined_origins: FrozenSet[int] = states[0].origin_params
+        has_ext = states[0].has_external
         chosen = states[0]
+
         for s in states[1:]:
             combined_sanitized = combined_sanitized & s.sanitized_for
+            combined_origins = combined_origins | s.origin_params
+            has_ext = has_ext or s.has_external
             if len(s.sanitized_for) < len(chosen.sanitized_for):
                 chosen = s
+
         step = TaintStep(
             line=getattr(stmt, "lineno", 1),
             col=getattr(stmt, "col_offset", 0) + 1,
@@ -328,7 +494,24 @@ class IntraproceduralTaintAnalyzer:
             source=chosen.source,
             trace=chosen.trace + (step,),
             sanitized_for=combined_sanitized,
+            origin_params=combined_origins,
+            has_external=has_ext,
         )
+
+    def _resolve_local_callee(self, func_expr: ast.AST) -> Optional[str]:
+        if isinstance(func_expr, ast.Name) and func_expr.id in self.summaries:
+            return func_expr.id
+        if isinstance(func_expr, ast.Attribute) and isinstance(func_expr.value, ast.Name):
+            owner = func_expr.value.id
+            attr = func_expr.attr
+            if owner in {"self", "cls"} and self._current_class is not None:
+                cand = f"{self._current_class}.{attr}"
+                if cand in self.summaries:
+                    return cand
+            cand = f"{owner}.{attr}"
+            if cand in self.summaries:
+                return cand
+        return None
 
     def _eval_expr_taint(self, expr: Optional[ast.AST], env: Dict[str, TaintState]) -> List[TaintState]:
         if expr is None or isinstance(expr, ast.Constant):
@@ -344,11 +527,10 @@ class IntraproceduralTaintAnalyzer:
                     col=expr.col_offset + 1,
                     message=f"Taint source: {root_name}[...]",
                 )
-                return [TaintState(source=root_name, trace=(step,))]
+                return [TaintState(source=root_name, trace=(step,), has_external=True)]
             return self._eval_expr_taint(expr.value, env) + self._eval_expr_taint(expr.slice, env)
 
         if isinstance(expr, ast.Attribute):
-            # Path(user_file).name strips directory separators (neutralizes CWE-22)
             inner = self._eval_expr_taint(expr.value, env)
             if expr.attr == "name" and inner:
                 step = TaintStep(
@@ -362,16 +544,63 @@ class IntraproceduralTaintAnalyzer:
         if isinstance(expr, ast.Call):
             resolved = self._resolve_name(expr.func)
 
-            # Direct external taint sources
+            # 1. Direct external taint sources
             if resolved in TAINT_SOURCE_CALLS:
                 step = TaintStep(
                     line=expr.lineno,
                     col=expr.col_offset + 1,
                     message=f"Taint source: {resolved}()",
                 )
-                return [TaintState(source=resolved, trace=(step,))]
+                return [TaintState(source=resolved, trace=(step,), has_external=True)]
 
-            # Gather taint from receiver (method call) + args + keyword args
+            # 2. Interprocedural local function summary lookup
+            local_callee = self._resolve_local_callee(expr.func)
+            if local_callee is not None:
+                summary = self.summaries[local_callee]
+                bound_args = _bind_call_args(expr, summary.param_names)
+                out_states: List[TaintState] = []
+
+                if summary.returns_external_source is not None:
+                    ext_step = TaintStep(
+                        line=expr.lineno,
+                        col=expr.col_offset + 1,
+                        message=(
+                            f"Taint source: interprocedural return from {local_callee}() "
+                            f"({summary.returns_external_source})"
+                        ),
+                    )
+                    out_states.append(
+                        TaintState(
+                            source=summary.returns_external_source,
+                            trace=(ext_step,),
+                            sanitized_for=summary.external_return_sanitizers,
+                            origin_params=frozenset(),
+                            has_external=True,
+                        )
+                    )
+
+                for p_idx, extra_san in summary.return_param_sanitizers.items():
+                    arg_node = bound_args.get(p_idx)
+                    if arg_node is None:
+                        continue
+                    for st in self._eval_expr_taint(arg_node, env):
+                        if extra_san:
+                            msg = f"Sanitized for {', '.join(sorted(extra_san))} via helper {local_callee}()"
+                        else:
+                            msg = f"Interprocedural return from helper {local_callee}()"
+                        step = TaintStep(line=expr.lineno, col=expr.col_offset + 1, message=msg)
+                        out_states.append(
+                            TaintState(
+                                source=st.source,
+                                trace=st.trace + (step,),
+                                sanitized_for=st.sanitized_for | extra_san,
+                                origin_params=st.origin_params,
+                                has_external=st.has_external,
+                            )
+                        )
+                return out_states
+
+            # 3. External/stdlib call propagation & built-in sanitizers
             inner_states: List[TaintState] = []
             if isinstance(expr.func, ast.Attribute):
                 inner_states.extend(self._eval_expr_taint(expr.func.value, env))
@@ -439,10 +668,36 @@ class IntraproceduralTaintAnalyzer:
             self._scan_expr_sinks(child, env)
 
     def _check_call_sink(self, node: ast.Call, env: Dict[str, TaintState]) -> None:
+        # Interprocedural wrapper sink propagation
+        local_callee = self._resolve_local_callee(node.func)
+        if local_callee is not None:
+            summary = self.summaries[local_callee]
+            if summary.sink_params:
+                bound_args = _bind_call_args(node, summary.param_names)
+                for p_idx, contracts in summary.sink_params.items():
+                    arg_node = bound_args.get(p_idx)
+                    if arg_node is None:
+                        continue
+                    for contract in contracts:
+                        self._evaluate_sink(
+                            node=node,
+                            arg_node=arg_node,
+                            env=env,
+                            rule_id=contract.rule_id,
+                            cwe_id=contract.cwe_id,
+                            title=f"{contract.title} (via {local_callee})",
+                            severity=contract.severity,
+                            sink=f"{local_callee}->{contract.sink}",
+                            description=f"Tainted argument flows into wrapper '{local_callee}()' reaching {contract.cwe_id} sink '{contract.sink}'.",
+                            remediation=contract.remediation,
+                            flag_when_untainted=False,
+                        )
+            return
+
         resolved = self._resolve_name(node.func)
         attr_name = node.func.attr if isinstance(node.func, ast.Attribute) else None
 
-        # AEGIS-001 (CWE-89): SQL Injection (taint-proven, including indirect variables)
+        # AEGIS-001 (CWE-89): SQL Injection
         if attr_name in {"execute", "executemany"} and node.args:
             self._evaluate_sink(
                 node=node,
@@ -538,7 +793,7 @@ class IntraproceduralTaintAnalyzer:
                 flag_when_untainted=True,
             )
 
-        # AEGIS-005 (CWE-22): Path Traversal in File Open (taint-proven)
+        # AEGIS-005 (CWE-22): Path Traversal in File Open
         if resolved in {"open", "builtins.open", "io.open"} and node.args:
             self._evaluate_sink(
                 node=node,
@@ -573,6 +828,23 @@ class IntraproceduralTaintAnalyzer:
         was_sanitized = bool(states) and not active
 
         if was_sanitized:
+            return
+
+        if not self._record_findings:
+            if active:
+                contract = SinkContract(
+                    rule_id=rule_id,
+                    cwe_id=cwe_id,
+                    title=title,
+                    severity=severity,
+                    sink=sink,
+                    description=description,
+                    remediation=remediation,
+                    line=node.lineno,
+                )
+                for st in active:
+                    for p_idx in st.origin_params:
+                        self._collected_sink_params.setdefault(p_idx, []).append(contract)
             return
 
         if active:
@@ -673,3 +945,7 @@ class IntraproceduralTaintAnalyzer:
                 taint_trace=taint_trace,
             )
         )
+
+
+# Backward-compatible alias
+IntraproceduralTaintAnalyzer = InterproceduralTaintAnalyzer
