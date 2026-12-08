@@ -3,8 +3,9 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
+from aegis.benchmark import Stage1BenchmarkEvaluator
 from aegis.models import Severity
 from aegis.sarif import write_sarif
 from aegis.scanner import ASTSecurityScanner
@@ -14,7 +15,7 @@ from aegis.slicer import VulnerableSliceExtractor
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — AST, Taint, Call Graph & Slicer",
+        description="Aegis Adversarial Vulnerability Repair Agent — Stage 1 Discovery & Benchmark CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -39,6 +40,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     slice_cmd.add_argument("target", type=Path, help="Path to a Python file to analyze and slice.")
     slice_cmd.add_argument("--depth", type=int, default=2, help="Max local helper callee depth (default: 2).")
     slice_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path for slices.")
+
+    bench_cmd = sub.add_parser(
+        "benchmark",
+        help="Evaluate Stage 1 Precision, Recall, F1, and throughput on labeled samples.",
+    )
+    bench_cmd.add_argument("samples_dir", type=Path, help="Directory containing labeled vulnerable samples.")
+    bench_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    bench_cmd.add_argument(
+        "--min-f1",
+        type=float,
+        default=0.95,
+        help="Minimum F1 threshold required to exit 0 (default: 0.95).",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "scan":
@@ -108,6 +122,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             print(f"Sanitized slices written to: {args.json_out}")
         return 0
+
+    if args.command == "benchmark":
+        if not args.samples_dir.is_dir():
+            print(f"Error: samples directory '{args.samples_dir}' does not exist.", file=sys.stderr)
+            return 2
+
+        report = Stage1BenchmarkEvaluator().evaluate_directory(args.samples_dir)
+        print(
+            f"Aegis Stage 1 Benchmark | Files: {report.files_evaluated} | LOC: {report.total_loc} | "
+            f"TP: {report.true_positives} | FP: {report.false_positives} | FN: {report.false_negatives}"
+        )
+        print(
+            f"  Precision: {report.precision:.4f} | Recall: {report.recall:.4f} | "
+            f"F1: {report.f1_score:.4f} | Safe Controls Clean: {report.safe_controls_passed}/{report.safe_controls_total}"
+        )
+        print(
+            f"  Latency: {report.total_elapsed_ms:.2f} ms | Throughput: {report.loc_per_sec:,.0f} LOC/sec"
+        )
+        for fr in report.file_results:
+            print(
+                f"  - {fr.filename:<28} TP={fr.true_positives} FP={fr.false_positives} FN={fr.false_negatives} "
+                f"Safe={fr.safe_controls_passed}/{fr.safe_controls_total} ({fr.elapsed_ms:.2f} ms)"
+            )
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+            print(f"Benchmark report written to: {args.json_out}")
+
+        return 0 if report.f1_score >= args.min_f1 else 1
 
     return 0
 

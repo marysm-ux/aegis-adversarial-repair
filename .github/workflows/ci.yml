@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Interprocedural Taint & Slicer Verification
+    name: Pytest, Stage 1 Discovery & Benchmark Gate
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (25 tests)
+      - name: Run pytest suite (32 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -39,3 +39,6 @@ jobs:
 
       - name: Verify CLI call-graph cycles & ASI01 slice sanitization
         run: python -m aegis.cli slice benchmarks/vulnerable_samples/prompt_injection_sample.py --json-out reports/slices.json
+
+      - name: Run Stage 1 Precision/Recall/F1 Benchmark Gate
+        run: python -m aegis.cli benchmark benchmarks/vulnerable_samples --json-out reports/stage1_benchmark.json --min-f1 0.99
