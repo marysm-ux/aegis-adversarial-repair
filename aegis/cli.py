@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional, Sequence
 
 from aegis.benchmark import Stage1BenchmarkEvaluator
 from aegis.models import Severity
+from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sarif import write_sarif
 from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import VulnerableSliceExtractor
@@ -15,7 +16,7 @@ from aegis.slicer import VulnerableSliceExtractor
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Stage 1 Discovery & Benchmark CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery & Red-Blue Verification CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -52,6 +53,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=float,
         default=0.95,
         help="Minimum F1 threshold required to exit 0 (default: 0.95).",
+    )
+
+    pov_cmd = sub.add_parser(
+        "pov",
+        help="Run Stage 2 Red Agent Proof-of-Vulnerability (PoV) exploit verification on a Python file.",
+    )
+    pov_cmd.add_argument("target", type=Path, help="Path to Python file to scan and exploit-verify.")
+    pov_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
+    pov_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    pov_cmd.add_argument(
+        "--fail-on-confirmed",
+        action="store_true",
+        help="Return exit code 1 if any vulnerability is confirmed exploitable.",
     )
 
     args = parser.parse_args(argv)
@@ -152,6 +166,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Benchmark report written to: {args.json_out}")
 
         return 0 if report.f1_score >= args.min_f1 else 1
+
+    if args.command == "pov":
+        if not args.target.is_file():
+            print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
+            return 2
+
+        findings = ASTSecurityScanner().scan_file(args.target)
+        results = RedAgent(timeout_sec=args.timeout).verify_findings(args.target, findings)
+        confirmed = [r for r in results if r.status == PoVStatus.CONFIRMED]
+
+        print(
+            f"Aegis Red Agent PoV | File: {args.target.name} | Findings: {len(findings)} | "
+            f"Confirmed Exploits: {len(confirmed)}/{len(results)}"
+        )
+        for r in results:
+            print(
+                f"  [{r.status.value:<15}] {r.rule_id} ({r.cwe_id}) {r.function_name}() "
+                f"({r.elapsed_ms:.1f} ms) -> {r.evidence}"
+            )
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            out_data = {
+                "file": args.target.name,
+                "total_findings": len(findings),
+                "confirmed_exploits": len(confirmed),
+                "results": [
+                    {**asdict(r), "status": r.status.value} for r in results
+                ],
+            }
+            args.json_out.write_text(json.dumps(out_data, indent=2) + "\n", encoding="utf-8")
+            print(f"PoV verification report written to: {args.json_out}")
+
+        if args.fail_on_confirmed and confirmed:
+            return 1
+        return 0
 
     return 0
 
