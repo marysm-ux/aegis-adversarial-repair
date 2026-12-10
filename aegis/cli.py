@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
 from aegis.benchmark import Stage1BenchmarkEvaluator
+from aegis.blue_agent import BlueAgent, PatchStatus
 from aegis.models import Severity
 from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sarif import write_sarif
@@ -16,7 +17,7 @@ from aegis.slicer import VulnerableSliceExtractor
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Discovery & Red-Blue Verification CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV & Repair CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -66,6 +67,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--fail-on-confirmed",
         action="store_true",
         help="Return exit code 1 if any vulnerability is confirmed exploitable.",
+    )
+
+    repair_cmd = sub.add_parser(
+        "repair",
+        help="Run Stage 2 Blue Agent minimal patch synthesis and dual static/PoV verification.",
+    )
+    repair_cmd.add_argument("target", type=Path, help="Path to Python file to synthesize verified patches for.")
+    repair_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
+    repair_cmd.add_argument("--diff-out", type=Path, default=None, help="Optional unified diff (.diff) output path.")
+    repair_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    repair_cmd.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Overwrite target file with verified patches (off by default).",
     )
 
     args = parser.parse_args(argv)
@@ -192,9 +207,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "file": args.target.name,
                 "total_findings": len(findings),
                 "confirmed_exploits": len(confirmed),
-                "results": [
-                    {**asdict(r), "status": r.status.value} for r in results
-                ],
+                "results": [{**asdict(r), "status": r.status.value} for r in results],
             }
             args.json_out.write_text(json.dumps(out_data, indent=2) + "\n", encoding="utf-8")
             print(f"PoV verification report written to: {args.json_out}")
@@ -202,6 +215,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.fail_on_confirmed and confirmed:
             return 1
         return 0
+
+    if args.command == "repair":
+        if not args.target.is_file():
+            print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
+            return 2
+
+        report = BlueAgent(timeout_sec=args.timeout).repair_file(args.target)
+        print(
+            f"Aegis Blue Agent Repair | File: {report.file_path} | "
+            f"Verified: {report.verified_patches}/{report.total_findings} | "
+            f"Failed: {report.failed_patches} | ASI01 Neutralized: {report.asi01_alerts_neutralized}"
+        )
+        for r in report.results:
+            print(
+                f"  [{r.status.value:<19}] {r.rule_id} ({r.cwe_id}) {r.function_name}() "
+                f"strategy={r.strategy} edit_dist={r.line_edit_distance} "
+                f"static={r.static_findings_before}->{r.static_findings_after} "
+                f"pov={r.pov_before.value}->{r.pov_after.value}"
+            )
+
+        if args.diff_out is not None:
+            args.diff_out.parent.mkdir(parents=True, exist_ok=True)
+            args.diff_out.write_text(report.combined_unified_diff, encoding="utf-8")
+            print(f"Unified diff written to: {args.diff_out}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                "file_path": report.file_path,
+                "total_findings": report.total_findings,
+                "verified_patches": report.verified_patches,
+                "failed_patches": report.failed_patches,
+                "unsupported_patches": report.unsupported_patches,
+                "asi01_alerts_neutralized": report.asi01_alerts_neutralized,
+                "results": [
+                    {
+                        **{k: v for k, v in asdict(r).items() if k != "patched_source"},
+                        "status": r.status.value,
+                        "pov_before": r.pov_before.value,
+                        "pov_after": r.pov_after.value,
+                    }
+                    for r in report.results
+                ],
+            }
+            args.json_out.write_text(json.dumps(serialized, indent=2) + "\n", encoding="utf-8")
+            print(f"Repair report written to: {args.json_out}")
+
+        if args.in_place and report.verified_patches > 0:
+            args.target.write_text(report.final_source, encoding="utf-8")
+            print(f"Applied {report.verified_patches} verified patch(es) in-place to: {args.target}")
+
+        return 0 if report.failed_patches == 0 else 1
 
     return 0
 
