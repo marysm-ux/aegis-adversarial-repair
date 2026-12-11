@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional, Protocol, Sequence, Set, Tuple, Union
 
+from aegis.bypass import AdversarialBypassEngine, BypassSuiteReport
 from aegis.callgraph import CallGraphBuilder
 from aegis.models import VulnerabilityFinding
 from aegis.red_agent import PoVStatus, RedAgent
@@ -54,6 +55,9 @@ class PatchResult:
     patched_source: str
     elapsed_ms: float
     error_detail: str = ""
+    bypass_mutations_tested: int = 0
+    bypasses_found: int = 0
+    bypass_feedback: str = ""
 
 
 @dataclass(frozen=True)
@@ -345,7 +349,6 @@ class ASTPatchBackend:
                 nonlocal changed
                 self.generic_visit(node)
 
-                # Case 1: subprocess.run/Popen/call(..., shell=True)
                 if (
                     isinstance(node.func, ast.Attribute)
                     and node.func.attr in {"run", "Popen", "call", "check_call", "check_output"}
@@ -365,7 +368,6 @@ class ASTPatchBackend:
                             changed = True
                         return node
 
-                # Case 2: os.system(cmd)
                 is_os_system = (
                     isinstance(node.func, ast.Attribute)
                     and isinstance(node.func.value, ast.Name)
@@ -559,7 +561,6 @@ class ASTPatchBackend:
             nonlocal changed
             new_stmts: List[ast.stmt] = []
             for stmt in stmts:
-                # Case 1: full_path = os.path.join(base_dir, filename)
                 if (
                     isinstance(stmt, ast.Assign)
                     and len(stmt.targets) == 1
@@ -576,7 +577,6 @@ class ASTPatchBackend:
                     changed = True
                     continue
 
-                # Case 2: with open(f"/base/{filename}", ...) as fh:
                 if isinstance(stmt, ast.With):
                     inserted_guard = False
                     for item in stmt.items:
@@ -648,7 +648,6 @@ def _ensure_imports(source: str, required_imports: Sequence[str]) -> str:
     for req in required_imports:
         cleaned = req.strip()
         if cleaned.startswith("from "):
-            # e.g. "from pathlib import Path"
             parts = cleaned.split()
             if len(parts) == 4 and parts[2] == "import":
                 if (parts[1], parts[3]) not in existing_froms:
@@ -701,18 +700,22 @@ def _splice_function(
 class BlueAgent:
     """
     Stage 2 Blue Agent: synthesizes minimal patches from ASI01-shielded slices,
-    scores edit minimality, and gates every patch on BOTH static rescan and Red Agent PoV resistance.
+    scores edit minimality, and gates every patch on Stage 1 static rescan,
+    Stage 2 baseline PoV neutralization, and Stage 2 adversarial bypass resistance.
     """
 
     def __init__(
         self,
         backend: Optional[PatchBackend] = None,
         timeout_sec: float = 5.0,
+        enable_bypass_check: bool = True,
     ) -> None:
         self.backend: PatchBackend = backend or ASTPatchBackend()
+        self.enable_bypass_check = enable_bypass_check
         self._scanner = ASTSecurityScanner()
         self._slicer = VulnerableSliceExtractor(max_callee_depth=2)
         self._red_agent = RedAgent(timeout_sec=timeout_sec)
+        self._bypass_engine = AdversarialBypassEngine(timeout_sec=timeout_sec)
 
     def repair_finding(
         self,
@@ -757,7 +760,6 @@ class BlueAgent:
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        # Baseline verification before patching
         before_findings = self._count_function_findings(current_source, resolved.name, fn_name)
         pov_before_res = self._verify_source_with_red_agent(
             current_source, resolved.name, fn_name, finding
@@ -824,7 +826,6 @@ class BlueAgent:
                 error_detail=f"Patched source failed AST parse: {exc}",
             )
 
-        # Compute minimal unified diff and line-level Levenshtein distance
         diff_lines = list(
             difflib.unified_diff(
                 current_source.splitlines(keepends=True),
@@ -839,25 +840,37 @@ class BlueAgent:
             current_source.splitlines(), patched_source.splitlines()
         )
 
-        # Dual post-patch verification: Stage 1 static rescan + Stage 2 Red Agent PoV
+        # Triple post-patch verification:
+        # 1. Stage 1 static rescan
         after_findings = self._count_function_findings(patched_source, resolved.name, fn_name)
+        # 2. Stage 2 baseline Red Agent PoV
         pov_after_res = self._verify_source_with_red_agent(
             patched_source, resolved.name, fn_name, finding
         )
+        # 3. Stage 2 Adversarial Bypass Mutation Suite
+        bypass_report: Optional[BypassSuiteReport] = None
+        if self.enable_bypass_check:
+            bypass_report = self._verify_source_with_bypass_engine(
+                patched_source, resolved.name, fn_name, finding
+            )
 
         static_clean = after_findings == 0
         pov_neutralized = pov_after_res.status in (PoVStatus.NOT_EXPLOITABLE, PoVStatus.UNSUPPORTED)
+        bypass_clean = (bypass_report is None) or (not bypass_report.is_bypassed)
+
         status = (
             PatchStatus.VERIFIED
-            if (static_clean and pov_neutralized)
+            if (static_clean and pov_neutralized and bypass_clean)
             else PatchStatus.FAILED_VERIFICATION
         )
 
         error_detail = ""
-        if not static_clean:
-            error_detail = f"Static scanner still reported {after_findings} finding(s) in {fn_name}()."
+        if not bypass_clean and bypass_report is not None:
+            error_detail = bypass_report.feedback_for_blue
         elif not pov_neutralized:
             error_detail = f"Red Agent PoV still succeeded after patch: {pov_after_res.evidence}"
+        elif not static_clean:
+            error_detail = f"Static scanner still reported {after_findings} finding(s) in {fn_name}()."
 
         return PatchResult(
             rule_id=finding.rule_id,
@@ -878,6 +891,9 @@ class BlueAgent:
             patched_source=patched_source,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             error_detail=error_detail,
+            bypass_mutations_tested=bypass_report.total_mutations if bypass_report else 0,
+            bypasses_found=bypass_report.bypasses_found if bypass_report else 0,
+            bypass_feedback=bypass_report.feedback_for_blue if bypass_report else "",
         )
 
     def repair_file(self, target_file: Path) -> FileRepairReport:
@@ -890,7 +906,6 @@ class BlueAgent:
         processed_keys: Set[Tuple[Optional[str], str]] = set()
 
         for initial_finding in initial_findings:
-            # Re-locate the finding on the evolving working_source to keep line numbers exact
             live_findings = self._scanner.scan_source(working_source, rel_path=resolved.name)
             cg = CallGraphBuilder().build_from_source(working_source, filename=resolved.name)
             orig_cg = CallGraphBuilder().build_from_source(original_source, filename=resolved.name)
@@ -964,4 +979,22 @@ class BlueAgent:
                 rule_id=finding.rule_id,
                 line=finding.line,
                 rel_path=finding.file_path,
+            )
+
+    def _verify_source_with_bypass_engine(
+        self,
+        source: str,
+        filename: str,
+        fn_name: str,
+        finding: VulnerabilityFinding,
+    ) -> BypassSuiteReport:
+        with tempfile.TemporaryDirectory(prefix="aegis_bypass_") as tmp_dir:
+            tmp_file = Path(tmp_dir) / filename
+            tmp_file.write_text(source, encoding="utf-8")
+            return self._bypass_engine.test_function(
+                target_file=tmp_file,
+                function_name=fn_name,
+                cwe_id=finding.cwe_id,
+                sink=finding.sink,
+                stop_on_first_bypass=False,
             )

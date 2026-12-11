@@ -3,10 +3,12 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from aegis.benchmark import Stage1BenchmarkEvaluator
-from aegis.blue_agent import BlueAgent, PatchStatus
+from aegis.blue_agent import BlueAgent
+from aegis.bypass import AdversarialBypassEngine, BypassSuiteReport
+from aegis.callgraph import CallGraphBuilder
 from aegis.models import Severity
 from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sarif import write_sarif
@@ -17,7 +19,7 @@ from aegis.slicer import VulnerableSliceExtractor
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV & Repair CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass & Repair CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -69,9 +71,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Return exit code 1 if any vulnerability is confirmed exploitable.",
     )
 
+    bypass_cmd = sub.add_parser(
+        "bypass",
+        help="Run Stage 2 Adversarial Bypass Mutation Engine against candidate patches or findings.",
+    )
+    bypass_cmd.add_argument("target", type=Path, help="Path to Python file to audit with bypass mutations.")
+    bypass_cmd.add_argument("--function", type=str, default=None, help="Optional specific function name to test.")
+    bypass_cmd.add_argument("--cwe", type=str, default=None, help="CWE ID (required when --function is provided).")
+    bypass_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-mutation timeout in seconds (default: 5.0).")
+    bypass_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    bypass_cmd.add_argument(
+        "--fail-on-bypass",
+        action="store_true",
+        help="Return exit code 1 if any bypass mutation succeeds.",
+    )
+
     repair_cmd = sub.add_parser(
         "repair",
-        help="Run Stage 2 Blue Agent minimal patch synthesis and dual static/PoV verification.",
+        help="Run Stage 2 Blue Agent minimal patch synthesis with static, PoV, and bypass verification.",
     )
     repair_cmd.add_argument("target", type=Path, help="Path to Python file to synthesize verified patches for.")
     repair_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
@@ -216,6 +233,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         return 0
 
+    if args.command == "bypass":
+        if not args.target.is_file():
+            print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
+            return 2
+
+        engine = AdversarialBypassEngine(timeout_sec=args.timeout)
+        suite_reports: List[BypassSuiteReport] = []
+
+        if args.function is not None:
+            if not args.cwe:
+                print("Error: --cwe is required when --function is specified.", file=sys.stderr)
+                return 2
+            suite_reports.append(
+                engine.test_function(args.target, args.function, args.cwe)
+            )
+        else:
+            source = args.target.read_text(encoding="utf-8-sig")
+            cg = CallGraphBuilder().build_from_source(source, filename=args.target.name)
+            findings = ASTSecurityScanner().scan_file(args.target)
+            seen_targets = set()
+            for f in findings:
+                fn_name = cg.get_enclosing_function(f.line)
+                if fn_name is None or (fn_name, f.cwe_id) in seen_targets:
+                    continue
+                seen_targets.add((fn_name, f.cwe_id))
+                suite_reports.append(
+                    engine.test_function(args.target, fn_name, f.cwe_id, sink=f.sink)
+                )
+
+        bypassed_count = sum(1 for sr in suite_reports if sr.is_bypassed)
+        print(
+            f"Aegis Adversarial Bypass | File: {args.target.name} | "
+            f"Targets Tested: {len(suite_reports)} | Bypassed: {bypassed_count}/{len(suite_reports)}"
+        )
+        for sr in suite_reports:
+            tag = "BYPASSED" if sr.is_bypassed else "RESISTED"
+            print(
+                f"  [{tag:<8}] ({sr.cwe_id}) {sr.function_name}() "
+                f"hits={sr.bypasses_found}/{sr.total_mutations} ({sr.elapsed_ms:.1f} ms) -> {sr.feedback_for_blue}"
+            )
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            out_payload = {
+                "file": args.target.name,
+                "targets_tested": len(suite_reports),
+                "bypassed_targets": bypassed_count,
+                "reports": [
+                    {
+                        **{k: v for k, v in asdict(sr).items() if k != "outcomes"},
+                        "outcomes": [
+                            {**asdict(o), "status": o.status.value} for o in sr.outcomes
+                        ],
+                    }
+                    for sr in suite_reports
+                ],
+            }
+            args.json_out.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+            print(f"Bypass audit report written to: {args.json_out}")
+
+        if args.fail_on_bypass and bypassed_count > 0:
+            return 1
+        return 0
+
     if args.command == "repair":
         if not args.target.is_file():
             print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
@@ -232,7 +313,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"  [{r.status.value:<19}] {r.rule_id} ({r.cwe_id}) {r.function_name}() "
                 f"strategy={r.strategy} edit_dist={r.line_edit_distance} "
                 f"static={r.static_findings_before}->{r.static_findings_after} "
-                f"pov={r.pov_before.value}->{r.pov_after.value}"
+                f"pov={r.pov_before.value}->{r.pov_after.value} "
+                f"bypass={r.bypasses_found}/{r.bypass_mutations_tested}"
             )
 
         if args.diff_out is not None:

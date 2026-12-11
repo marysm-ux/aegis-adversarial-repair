@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Stage 1 Discovery & Stage 2 Red-Blue Repair
+    name: Pytest, Stage 1 Discovery & Stage 2 Red-Blue Bypass Verification
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (46 tests)
+      - name: Run pytest suite (54 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -46,5 +46,8 @@ jobs:
       - name: Run Stage 2 Red Agent PoV Verification
         run: python -m aegis.cli pov benchmarks/vulnerable_samples/pov_targets.py --json-out reports/pov_report.json
 
-      - name: Run Stage 2 Blue Agent Minimal Patch Synthesis & Verification
+      - name: Run Stage 2 Adversarial Bypass Audit on Shallow Patches
+        run: python -m aegis.cli bypass benchmarks/vulnerable_samples/shallow_patches.py --json-out reports/bypass_report.json
+
+      - name: Run Stage 2 Blue Agent Minimal Patch Synthesis & Triple-Gate Verification
         run: python -m aegis.cli repair benchmarks/vulnerable_samples/pov_targets.py --diff-out reports/pov_fixes.diff --json-out reports/repair_report.json
