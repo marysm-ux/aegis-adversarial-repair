@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from aegis.benchmark import Stage1BenchmarkEvaluator
-from aegis.blue_agent import BlueAgent
+from aegis.blue_agent import ASTPatchBackend, BlueAgent, PatchBackend
 from aegis.bypass import AdversarialBypassEngine, BypassSuiteReport
 from aegis.callgraph import CallGraphBuilder
+from aegis.llm_backend import AdversarialDemoBackend, FallbackPatchBackend, LLMPatchBackend
+from aegis.loop import AdversarialRepairLoop
 from aegis.models import Severity
 from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sarif import write_sarif
@@ -16,10 +18,22 @@ from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import VulnerableSliceExtractor
 
 
+def _build_backend(name: str) -> PatchBackend:
+    if name == "ast":
+        return ASTPatchBackend()
+    if name == "demo-adversarial":
+        return AdversarialDemoBackend()
+    if name == "llm":
+        return LLMPatchBackend()
+    if name == "llm-fallback":
+        return FallbackPatchBackend(primary=LLMPatchBackend(), fallback=ASTPatchBackend())
+    raise ValueError(f"Unknown backend: {name}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass & Repair CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass & Loop CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -88,7 +102,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     repair_cmd = sub.add_parser(
         "repair",
-        help="Run Stage 2 Blue Agent minimal patch synthesis with static, PoV, and bypass verification.",
+        help="Run single-pass Stage 2 Blue Agent patch synthesis with static, PoV, and bypass verification.",
     )
     repair_cmd.add_argument("target", type=Path, help="Path to Python file to synthesize verified patches for.")
     repair_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
@@ -98,6 +112,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--in-place",
         action="store_true",
         help="Overwrite target file with verified patches (off by default).",
+    )
+
+    loop_cmd = sub.add_parser(
+        "loop",
+        help="Run Multi-Round Red-Blue Adversarial Convergence Loop with feedback-driven self-healing.",
+    )
+    loop_cmd.add_argument("target", type=Path, help="Path to Python file to repair iteratively.")
+    loop_cmd.add_argument("--max-rounds", type=int, default=3, help="Max Red-Blue repair rounds per finding (default: 3).")
+    loop_cmd.add_argument(
+        "--backend",
+        choices=["ast", "demo-adversarial", "llm", "llm-fallback"],
+        default="ast",
+        help="Patch backend to drive Blue Agent synthesis (default: ast).",
+    )
+    loop_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
+    loop_cmd.add_argument("--diff-out", type=Path, default=None, help="Optional unified diff (.diff) output path.")
+    loop_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    loop_cmd.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Overwrite target file with converged patches (off by default).",
     )
 
     args = parser.parse_args(argv)
@@ -245,9 +280,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.cwe:
                 print("Error: --cwe is required when --function is specified.", file=sys.stderr)
                 return 2
-            suite_reports.append(
-                engine.test_function(args.target, args.function, args.cwe)
-            )
+            suite_reports.append(engine.test_function(args.target, args.function, args.cwe))
         else:
             source = args.target.read_text(encoding="utf-8-sig")
             cg = CallGraphBuilder().build_from_source(source, filename=args.target.name)
@@ -349,6 +382,87 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Applied {report.verified_patches} verified patch(es) in-place to: {args.target}")
 
         return 0 if report.failed_patches == 0 else 1
+
+    if args.command == "loop":
+        if not args.target.is_file():
+            print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
+            return 2
+
+        backend = _build_backend(args.backend)
+        loop_report = AdversarialRepairLoop(
+            backend=backend,
+            max_rounds=args.max_rounds,
+            timeout_sec=args.timeout,
+        ).run_file(args.target)
+
+        print(
+            f"Aegis Adversarial Loop | File: {loop_report.file_path} | Backend: {args.backend} | "
+            f"Converged: {loop_report.converged_count}/{loop_report.total_findings} | "
+            f"Total Rounds: {loop_report.total_rounds_executed} | "
+            f"Bypasses Caught: {loop_report.total_bypasses_caught}"
+        )
+        for item in loop_report.results:
+            state = "CONVERGED" if item.converged else item.final_status.value
+            print(
+                f"  [{state:<19}] {item.rule_id} ({item.cwe_id}) {item.function_name}() "
+                f"rounds={item.rounds_used}/{item.max_rounds} "
+                f"bypasses_caught={item.total_bypasses_caught} "
+                f"final_strategy={item.final_strategy}"
+            )
+            for rt in item.round_history:
+                print(
+                    f"      Round {rt.round_num}: [{rt.status.value}] strategy={rt.strategy} "
+                    f"static={rt.static_findings_after} pov={rt.pov_after.value} "
+                    f"bypass={rt.bypasses_found}/{rt.bypass_mutations_tested}"
+                )
+
+        if args.diff_out is not None:
+            args.diff_out.parent.mkdir(parents=True, exist_ok=True)
+            args.diff_out.write_text(loop_report.combined_unified_diff, encoding="utf-8")
+            print(f"Unified diff written to: {args.diff_out}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            serialized_loop = {
+                "file_path": loop_report.file_path,
+                "backend": args.backend,
+                "max_rounds": loop_report.max_rounds,
+                "total_findings": loop_report.total_findings,
+                "converged_count": loop_report.converged_count,
+                "failed_count": loop_report.failed_count,
+                "unsupported_count": loop_report.unsupported_count,
+                "total_rounds_executed": loop_report.total_rounds_executed,
+                "total_bypasses_caught": loop_report.total_bypasses_caught,
+                "asi01_alerts_neutralized": loop_report.asi01_alerts_neutralized,
+                "elapsed_ms": loop_report.elapsed_ms,
+                "results": [
+                    {
+                        **{
+                            k: v
+                            for k, v in asdict(item).items()
+                            if k not in {"patched_source", "round_history"}
+                        },
+                        "final_status": item.final_status.value,
+                        "round_history": [
+                            {
+                                **asdict(rt),
+                                "status": rt.status.value,
+                                "pov_after": rt.pov_after.value,
+                            }
+                            for rt in item.round_history
+                        ],
+                    }
+                    for item in loop_report.results
+                ],
+            }
+            args.json_out.write_text(json.dumps(serialized_loop, indent=2) + "\n", encoding="utf-8")
+            print(f"Loop report written to: {args.json_out}")
+
+        if args.in_place and loop_report.converged_count > 0:
+            args.target.write_text(loop_report.final_source, encoding="utf-8")
+            print(f"Applied {loop_report.converged_count} converged patch(es) in-place to: {args.target}")
+
+        return 0 if loop_report.failed_count == 0 else 1
 
     return 0
 
