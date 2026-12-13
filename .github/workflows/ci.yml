@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Stage 1 Discovery & Stage 2 Adversarial Repair Loop
+    name: Pytest, Stage 1 Discovery & Stage 2 Adversarial Benchmark Gate
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (63 tests)
+      - name: Run pytest suite (70 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -43,11 +43,5 @@ jobs:
       - name: Run Stage 1 Precision/Recall/F1 Benchmark Gate
         run: python -m aegis.cli benchmark benchmarks/vulnerable_samples --json-out reports/stage1_benchmark.json --min-f1 0.99
 
-      - name: Run Stage 2 Red Agent PoV Verification
-        run: python -m aegis.cli pov benchmarks/vulnerable_samples/pov_targets.py --json-out reports/pov_report.json
-
-      - name: Run Stage 2 Adversarial Bypass Audit on Shallow Patches
-        run: python -m aegis.cli bypass benchmarks/vulnerable_samples/shallow_patches.py --json-out reports/bypass_report.json
-
-      - name: Run Stage 2 Multi-Round Red-Blue Self-Healing Loop
-        run: python -m aegis.cli loop benchmarks/vulnerable_samples/pov_targets.py --backend demo-adversarial --max-rounds 3 --diff-out reports/loop_fixes.diff --json-out reports/loop_report.json
+      - name: Run Stage 2 End-to-End Adversarial Repair & Bypass Benchmark Gate
+        run: python -m aegis.cli benchmark-stage2 benchmarks/vulnerable_samples --backend demo-adversarial --max-rounds 3 --min-convergence 0.99 --json-out reports/stage2_benchmark.json --md-out reports/stage2_scorecard.md

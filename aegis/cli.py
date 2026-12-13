@@ -16,6 +16,7 @@ from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sarif import write_sarif
 from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import VulnerableSliceExtractor
+from aegis.stage2_benchmark import Stage2BenchmarkEvaluator, render_markdown_scorecard
 
 
 def _build_backend(name: str) -> PatchBackend:
@@ -33,7 +34,7 @@ def _build_backend(name: str) -> PatchBackend:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass & Loop CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass, Loop & Benchmark CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -134,6 +135,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Overwrite target file with converged patches (off by default).",
     )
+
+    bench2_cmd = sub.add_parser(
+        "benchmark-stage2",
+        help="Evaluate end-to-end Stage 2 PoV confirmation, bypass defeat, convergence, and patch minimality.",
+    )
+    bench2_cmd.add_argument("samples_dir", type=Path, help="Directory containing pov_targets.py and shallow_patches.py.")
+    bench2_cmd.add_argument(
+        "--backend",
+        choices=["ast", "demo-adversarial", "llm", "llm-fallback"],
+        default="demo-adversarial",
+        help="Patch backend for multi-round repair evaluation (default: demo-adversarial).",
+    )
+    bench2_cmd.add_argument("--max-rounds", type=int, default=3, help="Max repair rounds per target (default: 3).")
+    bench2_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
+    bench2_cmd.add_argument(
+        "--min-convergence",
+        type=float,
+        default=0.95,
+        help="Minimum convergence rate required to exit 0 (default: 0.95).",
+    )
+    bench2_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    bench2_cmd.add_argument("--md-out", type=Path, default=None, help="Optional Markdown scorecard output path.")
 
     args = parser.parse_args(argv)
     if args.command == "scan":
@@ -463,6 +486,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Applied {loop_report.converged_count} converged patch(es) in-place to: {args.target}")
 
         return 0 if loop_report.failed_count == 0 else 1
+
+    if args.command == "benchmark-stage2":
+        if not args.samples_dir.is_dir():
+            print(f"Error: samples directory '{args.samples_dir}' does not exist.", file=sys.stderr)
+            return 2
+
+        backend = _build_backend(args.backend)
+        evaluator = Stage2BenchmarkEvaluator(
+            backend=backend,
+            backend_name=args.backend,
+            max_rounds=args.max_rounds,
+            timeout_sec=args.timeout,
+        )
+        s2 = evaluator.evaluate_directory(args.samples_dir)
+        print(
+            f"Aegis Stage 2 Benchmark | Backend: {s2.backend_name} | "
+            f"PoV Confirmed: {s2.pov_confirmed}/{s2.pov_total} ({s2.pov_confirmation_rate:.1%}) | "
+            f"Shallow Defeated: {s2.shallow_defeated}/{s2.shallow_total} ({s2.shallow_defeat_rate:.1%})"
+        )
+        print(
+            f"  Safe Bypass Resistance: {s2.safe_bypass_resisted}/{s2.safe_controls_total} "
+            f"({s2.safe_bypass_resistance_rate:.1%}) | "
+            f"Repair Convergence: {s2.converged_count}/{s2.repair_total} ({s2.convergence_rate:.1%})"
+        )
+        print(
+            f"  Avg Rounds: {s2.avg_rounds_to_converge:.2f} | Bypasses Caught: {s2.total_bypasses_caught} | "
+            f"Median Edit Dist: {s2.median_line_edit_distance:.1f} lines | "
+            f"Median Latency: {s2.median_repair_latency_ms:.1f} ms"
+        )
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(asdict(s2), indent=2) + "\n", encoding="utf-8")
+            print(f"Stage 2 JSON report written to: {args.json_out}")
+
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_markdown_scorecard(s2), encoding="utf-8")
+            print(f"Stage 2 Markdown scorecard written to: {args.md_out}")
+
+        gate_ok = (
+            s2.convergence_rate >= args.min_convergence
+            and s2.pov_confirmation_rate >= 1.0
+            and s2.shallow_defeat_rate >= 1.0
+            and s2.safe_bypass_resistance_rate >= 1.0
+        )
+        return 0 if gate_ok else 1
 
     return 0
 
