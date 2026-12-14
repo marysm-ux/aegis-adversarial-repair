@@ -1,8 +1,5 @@
 import json
 import os
-import subprocess
-import sys
-import tempfile
 import textwrap
 import time
 from dataclasses import dataclass
@@ -12,6 +9,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from aegis.callgraph import CallGraphBuilder
 from aegis.models import VulnerabilityFinding
+from aegis.sandbox import SandboxRunner, SubprocessSandbox
 
 
 class PoVStatus(str, Enum):
@@ -45,9 +43,10 @@ _HARNESS_LOADER_PRELUDE = textwrap.dedent(
     from pathlib import Path
 
     def _load_target_fn(module_path: str, fn_name: str):
-        spec = importlib.util.spec_from_file_location("_aegis_target", module_path)
+        resolved_path = os.environ.get("AEGIS_TARGET_FILE") or module_path
+        spec = importlib.util.spec_from_file_location("_aegis_target", resolved_path)
         if spec is None or spec.loader is None:
-            raise RuntimeError(f"Could not load module: {module_path}")
+            raise RuntimeError(f"Could not load module: {resolved_path}")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         if "." in fn_name:
@@ -64,12 +63,17 @@ _HARNESS_LOADER_PRELUDE = textwrap.dedent(
 
 class RedAgent:
     """
-    Stage 2 Red Agent: synthesizes and executes Proof-of-Vulnerability (PoV)
-    harnesses inside isolated temporary workspaces with subprocess timeouts.
+    Stage 2/3 Red Agent: synthesizes and executes Proof-of-Vulnerability (PoV)
+    harnesses inside a pluggable SandboxRunner (SubprocessSandbox or hardened DockerSandbox).
     """
 
-    def __init__(self, timeout_sec: float = 5.0) -> None:
+    def __init__(
+        self,
+        timeout_sec: float = 5.0,
+        sandbox: Optional[SandboxRunner] = None,
+    ) -> None:
         self.timeout_sec = timeout_sec
+        self.sandbox: SandboxRunner = sandbox or SubprocessSandbox(timeout_sec=timeout_sec)
         self._cg_builder = CallGraphBuilder()
 
     def verify_findings(
@@ -144,7 +148,7 @@ class RedAgent:
             )
 
         payload_summary, harness_code = built
-        status, evidence = self._execute_in_temp_workspace(harness_code)
+        status, evidence = self._execute_in_temp_workspace(harness_code, target_file=resolved)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         return PoVResult(
@@ -342,32 +346,28 @@ class RedAgent:
 
         return None
 
-    def _execute_in_temp_workspace(self, harness_code: str) -> Tuple[PoVStatus, str]:
-        with tempfile.TemporaryDirectory(prefix="aegis_pov_") as tmp_dir:
-            harness_path = Path(tmp_dir) / "pov_harness.py"
-            harness_path.write_text(harness_code, encoding="utf-8")
+    def _execute_in_temp_workspace(
+        self,
+        harness_code: str,
+        target_file: Optional[Path] = None,
+    ) -> Tuple[PoVStatus, str]:
+        exec_res = self.sandbox.execute(harness_code, target_file=target_file)
+        if exec_res.timed_out:
+            return PoVStatus.ERROR, f"PoV harness timed out after {self.timeout_sec:.2f}s."
 
+        lines = [ln.strip() for ln in exec_res.stdout.splitlines() if ln.strip()]
+        for line in reversed(lines):
             try:
-                proc = subprocess.run(
-                    [sys.executable, str(harness_path)],
-                    cwd=tmp_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_sec,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return PoVStatus.ERROR, f"PoV harness timed out after {self.timeout_sec:.2f}s."
+                parsed = json.loads(line)
+                if "confirmed" in parsed and "evidence" in parsed:
+                    status = PoVStatus.CONFIRMED if parsed["confirmed"] else PoVStatus.NOT_EXPLOITABLE
+                    return status, str(parsed["evidence"])
+            except json.JSONDecodeError:
+                continue
 
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            for line in reversed(lines):
-                try:
-                    parsed = json.loads(line)
-                    if "confirmed" in parsed and "evidence" in parsed:
-                        status = PoVStatus.CONFIRMED if parsed["confirmed"] else PoVStatus.NOT_EXPLOITABLE
-                        return status, str(parsed["evidence"])
-                except json.JSONDecodeError:
-                    continue
-
-            stderr_tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "no output"
-            return PoVStatus.ERROR, f"Harness exited with code {proc.returncode}: {stderr_tail}"
+        stderr_tail = (
+            exec_res.stderr.strip().splitlines()[-1]
+            if exec_res.stderr.strip()
+            else "no output"
+        )
+        return PoVStatus.ERROR, f"Harness exited with code {exec_res.returncode}: {stderr_tail}"

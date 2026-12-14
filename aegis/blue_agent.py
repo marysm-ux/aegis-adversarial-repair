@@ -14,6 +14,7 @@ from aegis.bypass import AdversarialBypassEngine, BypassSuiteReport
 from aegis.callgraph import CallGraphBuilder
 from aegis.models import VulnerabilityFinding
 from aegis.red_agent import PoVStatus, RedAgent
+from aegis.sandbox import SandboxRunner
 from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import CodeSlice, VulnerableSliceExtractor
 
@@ -709,13 +710,14 @@ class BlueAgent:
         backend: Optional[PatchBackend] = None,
         timeout_sec: float = 5.0,
         enable_bypass_check: bool = True,
+        sandbox: Optional[SandboxRunner] = None,
     ) -> None:
         self.backend: PatchBackend = backend or ASTPatchBackend()
         self.enable_bypass_check = enable_bypass_check
         self._scanner = ASTSecurityScanner()
         self._slicer = VulnerableSliceExtractor(max_callee_depth=2)
-        self._red_agent = RedAgent(timeout_sec=timeout_sec)
-        self._bypass_engine = AdversarialBypassEngine(timeout_sec=timeout_sec)
+        self._red_agent = RedAgent(timeout_sec=timeout_sec, sandbox=sandbox)
+        self._bypass_engine = AdversarialBypassEngine(timeout_sec=timeout_sec, sandbox=sandbox)
 
     def repair_finding(
         self,

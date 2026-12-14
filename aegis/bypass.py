@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from aegis.red_agent import PoVStatus, RedAgent, _HARNESS_LOADER_PRELUDE
+from aegis.sandbox import SandboxRunner
 
 
 @dataclass(frozen=True)
@@ -49,9 +50,9 @@ class AdversarialBypassEngine:
     and feeds actionable failure diagnostics back to the Blue Agent.
     """
 
-    def __init__(self, timeout_sec: float = 5.0) -> None:
+    def __init__(self, timeout_sec: float = 5.0, sandbox: Optional[SandboxRunner] = None) -> None:
         self.timeout_sec = timeout_sec
-        self._red_agent = RedAgent(timeout_sec=timeout_sec)
+        self._red_agent = RedAgent(timeout_sec=timeout_sec, sandbox=sandbox)
 
     def generate_mutations(
         self,
@@ -299,7 +300,7 @@ class AdversarialBypassEngine:
 
         for mut in mutations:
             mt0 = time.perf_counter()
-            status, evidence = self._red_agent._execute_in_temp_workspace(mut.harness_code)
+            status, evidence = self._red_agent._execute_in_temp_workspace(mut.harness_code, target_file=resolved)
             m_ms = (time.perf_counter() - mt0) * 1000.0
             outcomes.append(
                 MutationOutcome(

@@ -13,6 +13,7 @@ from aegis.llm_backend import AdversarialDemoBackend, FallbackPatchBackend, LLMP
 from aegis.loop import AdversarialRepairLoop
 from aegis.models import Severity
 from aegis.red_agent import PoVStatus, RedAgent
+from aegis.sandbox import create_sandbox
 from aegis.sarif import write_sarif
 from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import VulnerableSliceExtractor
@@ -31,10 +32,25 @@ def _build_backend(name: str) -> PatchBackend:
     raise ValueError(f"Unknown backend: {name}")
 
 
+def _add_sandbox_args(cmd_parser: argparse.ArgumentParser) -> None:
+    cmd_parser.add_argument(
+        "--sandbox",
+        choices=["subprocess", "docker", "auto"],
+        default="subprocess",
+        help="Execution sandbox backend (default: subprocess).",
+    )
+    cmd_parser.add_argument(
+        "--sandbox-image",
+        type=str,
+        default="aegis-sandbox:latest",
+        help="Docker image tag for docker/auto sandbox modes (default: aegis-sandbox:latest).",
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass, Loop & Benchmark CLI",
+        description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass, Loop & Sandbox CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -85,6 +101,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Return exit code 1 if any vulnerability is confirmed exploitable.",
     )
+    _add_sandbox_args(pov_cmd)
 
     bypass_cmd = sub.add_parser(
         "bypass",
@@ -100,6 +117,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Return exit code 1 if any bypass mutation succeeds.",
     )
+    _add_sandbox_args(bypass_cmd)
 
     repair_cmd = sub.add_parser(
         "repair",
@@ -114,6 +132,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Overwrite target file with verified patches (off by default).",
     )
+    _add_sandbox_args(repair_cmd)
 
     loop_cmd = sub.add_parser(
         "loop",
@@ -135,6 +154,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Overwrite target file with converged patches (off by default).",
     )
+    _add_sandbox_args(loop_cmd)
 
     bench2_cmd = sub.add_parser(
         "benchmark-stage2",
@@ -157,6 +177,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     bench2_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
     bench2_cmd.add_argument("--md-out", type=Path, default=None, help="Optional Markdown scorecard output path.")
+    _add_sandbox_args(bench2_cmd)
+
+    sbx_cmd = sub.add_parser(
+        "sandbox",
+        help="Inspect and self-test the Stage 3 execution sandbox (subprocess, docker, or auto).",
+    )
+    sbx_cmd.add_argument(
+        "--mode",
+        choices=["subprocess", "docker", "auto"],
+        default="auto",
+        help="Sandbox mode to verify (default: auto).",
+    )
+    sbx_cmd.add_argument(
+        "--image",
+        type=str,
+        default="aegis-sandbox:latest",
+        help="Docker sandbox image tag (default: aegis-sandbox:latest).",
+    )
+    sbx_cmd.add_argument("--timeout", type=float, default=5.0, help="Self-test timeout in seconds (default: 5.0).")
+    sbx_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
 
     args = parser.parse_args(argv)
     if args.command == "scan":
@@ -257,18 +297,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         return 0 if report.f1_score >= args.min_f1 else 1
 
+    if args.command == "sandbox":
+        runner = create_sandbox(mode=args.mode, timeout_sec=args.timeout, image=args.image)
+        rep = runner.run_self_test()
+        status_tag = "PASS" if rep.passed else "FAIL"
+        print(
+            f"Aegis Sandbox Self-Test [{status_tag}] | Backend: {rep.backend} | "
+            f"Docker: {rep.docker_available} | Image: {rep.image_available} | "
+            f"Non-Root: {rep.ran_as_non_root} | Net-Blocked: {rep.network_blocked} | "
+            f"RO-RootFS: {rep.rootfs_readonly} | WS-Writable: {rep.workspace_writable} ({rep.elapsed_ms:.1f} ms)"
+        )
+        print(f"  {rep.details}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(asdict(rep), indent=2) + "\n", encoding="utf-8")
+            print(f"Sandbox self-test report written to: {args.json_out}")
+
+        return 0 if rep.passed else 1
+
     if args.command == "pov":
         if not args.target.is_file():
             print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
             return 2
 
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
         findings = ASTSecurityScanner().scan_file(args.target)
-        results = RedAgent(timeout_sec=args.timeout).verify_findings(args.target, findings)
+        results = RedAgent(timeout_sec=args.timeout, sandbox=sandbox).verify_findings(args.target, findings)
         confirmed = [r for r in results if r.status == PoVStatus.CONFIRMED]
 
         print(
-            f"Aegis Red Agent PoV | File: {args.target.name} | Findings: {len(findings)} | "
-            f"Confirmed Exploits: {len(confirmed)}/{len(results)}"
+            f"Aegis Red Agent PoV | File: {args.target.name} | Sandbox: {sandbox.backend_name} | "
+            f"Findings: {len(findings)} | Confirmed Exploits: {len(confirmed)}/{len(results)}"
         )
         for r in results:
             print(
@@ -280,6 +340,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             out_data = {
                 "file": args.target.name,
+                "sandbox": sandbox.backend_name,
                 "total_findings": len(findings),
                 "confirmed_exploits": len(confirmed),
                 "results": [{**asdict(r), "status": r.status.value} for r in results],
@@ -296,7 +357,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
             return 2
 
-        engine = AdversarialBypassEngine(timeout_sec=args.timeout)
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
+        engine = AdversarialBypassEngine(timeout_sec=args.timeout, sandbox=sandbox)
         suite_reports: List[BypassSuiteReport] = []
 
         if args.function is not None:
@@ -320,7 +382,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         bypassed_count = sum(1 for sr in suite_reports if sr.is_bypassed)
         print(
-            f"Aegis Adversarial Bypass | File: {args.target.name} | "
+            f"Aegis Adversarial Bypass | File: {args.target.name} | Sandbox: {sandbox.backend_name} | "
             f"Targets Tested: {len(suite_reports)} | Bypassed: {bypassed_count}/{len(suite_reports)}"
         )
         for sr in suite_reports:
@@ -334,6 +396,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             out_payload = {
                 "file": args.target.name,
+                "sandbox": sandbox.backend_name,
                 "targets_tested": len(suite_reports),
                 "bypassed_targets": bypassed_count,
                 "reports": [
@@ -358,9 +421,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
             return 2
 
-        report = BlueAgent(timeout_sec=args.timeout).repair_file(args.target)
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
+        report = BlueAgent(timeout_sec=args.timeout, sandbox=sandbox).repair_file(args.target)
         print(
-            f"Aegis Blue Agent Repair | File: {report.file_path} | "
+            f"Aegis Blue Agent Repair | File: {report.file_path} | Sandbox: {sandbox.backend_name} | "
             f"Verified: {report.verified_patches}/{report.total_findings} | "
             f"Failed: {report.failed_patches} | ASI01 Neutralized: {report.asi01_alerts_neutralized}"
         )
@@ -382,6 +446,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             serialized = {
                 "file_path": report.file_path,
+                "sandbox": sandbox.backend_name,
                 "total_findings": report.total_findings,
                 "verified_patches": report.verified_patches,
                 "failed_patches": report.failed_patches,
@@ -411,18 +476,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error: target '{args.target}' must be an existing Python file.", file=sys.stderr)
             return 2
 
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
         backend = _build_backend(args.backend)
         loop_report = AdversarialRepairLoop(
             backend=backend,
             max_rounds=args.max_rounds,
             timeout_sec=args.timeout,
+            sandbox=sandbox,
         ).run_file(args.target)
 
         print(
             f"Aegis Adversarial Loop | File: {loop_report.file_path} | Backend: {args.backend} | "
-            f"Converged: {loop_report.converged_count}/{loop_report.total_findings} | "
-            f"Total Rounds: {loop_report.total_rounds_executed} | "
-            f"Bypasses Caught: {loop_report.total_bypasses_caught}"
+            f"Sandbox: {sandbox.backend_name} | Converged: {loop_report.converged_count}/{loop_report.total_findings} | "
+            f"Total Rounds: {loop_report.total_rounds_executed} | Bypasses Caught: {loop_report.total_bypasses_caught}"
         )
         for item in loop_report.results:
             state = "CONVERGED" if item.converged else item.final_status.value
@@ -449,6 +515,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             serialized_loop = {
                 "file_path": loop_report.file_path,
                 "backend": args.backend,
+                "sandbox": sandbox.backend_name,
                 "max_rounds": loop_report.max_rounds,
                 "total_findings": loop_report.total_findings,
                 "converged_count": loop_report.converged_count,
@@ -492,16 +559,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error: samples directory '{args.samples_dir}' does not exist.", file=sys.stderr)
             return 2
 
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
         backend = _build_backend(args.backend)
         evaluator = Stage2BenchmarkEvaluator(
             backend=backend,
             backend_name=args.backend,
             max_rounds=args.max_rounds,
             timeout_sec=args.timeout,
+            sandbox=sandbox,
         )
         s2 = evaluator.evaluate_directory(args.samples_dir)
         print(
-            f"Aegis Stage 2 Benchmark | Backend: {s2.backend_name} | "
+            f"Aegis Stage 2 Benchmark | Backend: {s2.backend_name} | Sandbox: {sandbox.backend_name} | "
             f"PoV Confirmed: {s2.pov_confirmed}/{s2.pov_total} ({s2.pov_confirmation_rate:.1%}) | "
             f"Shallow Defeated: {s2.shallow_defeated}/{s2.shallow_total} ({s2.shallow_defeat_rate:.1%})"
         )

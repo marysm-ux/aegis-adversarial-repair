@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Stage 1 Discovery & Stage 2 Adversarial Benchmark Gate
+    name: Pytest, Stage 1-2 Benchmarks & Stage 3 Hardened Docker Sandbox
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (70 tests)
+      - name: Run pytest suite (79 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -45,3 +45,12 @@ jobs:
 
       - name: Run Stage 2 End-to-End Adversarial Repair & Bypass Benchmark Gate
         run: python -m aegis.cli benchmark-stage2 benchmarks/vulnerable_samples --backend demo-adversarial --max-rounds 3 --min-convergence 0.99 --json-out reports/stage2_benchmark.json --md-out reports/stage2_scorecard.md
+
+      - name: Build Stage 3 Hardened Non-Root Docker Sandbox Image
+        run: docker build -f Dockerfile.sandbox -t aegis-sandbox:latest .
+
+      - name: Run Live Docker Sandbox Isolation Self-Test
+        run: python -m aegis.cli sandbox --mode docker --json-out reports/sandbox_selftest.json
+
+      - name: Run Live Red Agent PoV Verification Inside Hardened Docker Sandbox
+        run: python -m aegis.cli pov benchmarks/vulnerable_samples/pov_targets.py --sandbox docker --json-out reports/pov_docker.json

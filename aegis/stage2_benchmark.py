@@ -9,6 +9,7 @@ from aegis.blue_agent import ASTPatchBackend, PatchBackend
 from aegis.bypass import AdversarialBypassEngine
 from aegis.loop import AdversarialRepairLoop
 from aegis.red_agent import PoVStatus, RedAgent
+from aegis.sandbox import SandboxRunner
 from aegis.scanner import ASTSecurityScanner
 
 TargetSpec = Tuple[str, str, str]  # (function_name, cwe_id, sink)
@@ -115,17 +116,19 @@ class Stage2BenchmarkEvaluator:
         timeout_sec: float = 5.0,
         safe_controls: Sequence[TargetSpec] = DEFAULT_SAFE_CONTROLS,
         shallow_targets: Sequence[TargetSpec] = DEFAULT_SHALLOW_TARGETS,
+        sandbox: Optional[SandboxRunner] = None,
     ) -> None:
         self.backend: PatchBackend = backend or ASTPatchBackend()
         self.backend_name = backend_name
         self.max_rounds = max_rounds
         self.timeout_sec = timeout_sec
+        self.sandbox = sandbox
         self.safe_controls = tuple(safe_controls)
         self.shallow_targets = tuple(shallow_targets)
 
         self._scanner = ASTSecurityScanner()
-        self._red_agent = RedAgent(timeout_sec=timeout_sec)
-        self._bypass_engine = AdversarialBypassEngine(timeout_sec=timeout_sec)
+        self._red_agent = RedAgent(timeout_sec=timeout_sec, sandbox=sandbox)
+        self._bypass_engine = AdversarialBypassEngine(timeout_sec=timeout_sec, sandbox=sandbox)
 
     def evaluate_directory(
         self,
@@ -182,6 +185,7 @@ class Stage2BenchmarkEvaluator:
             backend=self.backend,
             max_rounds=self.max_rounds,
             timeout_sec=self.timeout_sec,
+            sandbox=self.sandbox,
         )
         loop_report = loop.run_file(pov_file)
 

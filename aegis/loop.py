@@ -8,6 +8,7 @@ from aegis.blue_agent import BlueAgent, PatchBackend, PatchStatus
 from aegis.callgraph import CallGraphBuilder
 from aegis.models import VulnerabilityFinding
 from aegis.red_agent import PoVStatus
+from aegis.sandbox import SandboxRunner
 from aegis.scanner import ASTSecurityScanner
 
 
@@ -76,6 +77,7 @@ class AdversarialRepairLoop:
         backend: Optional[PatchBackend] = None,
         max_rounds: int = 3,
         timeout_sec: float = 5.0,
+        sandbox: Optional[SandboxRunner] = None,
     ) -> None:
         if max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
@@ -85,6 +87,7 @@ class AdversarialRepairLoop:
             backend=backend,
             timeout_sec=timeout_sec,
             enable_bypass_check=True,
+            sandbox=sandbox,
         )
 
     def run_finding(
