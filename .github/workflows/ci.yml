@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Stage 1-2 Benchmarks & Stage 3 Hardened Docker Sandbox
+    name: Pytest, Stage 1-2 Benchmarks, Docker Sandbox & FastAPI Service
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (79 tests)
+      - name: Run pytest suite (88 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -54,3 +54,7 @@ jobs:
 
       - name: Run Live Red Agent PoV Verification Inside Hardened Docker Sandbox
         run: python -m aegis.cli pov benchmarks/vulnerable_samples/pov_targets.py --sandbox docker --json-out reports/pov_docker.json
+
+      - name: Run Stage 3 FastAPI Orchestration Smoke Check (Docker Sandbox Mode)
+        run: |
+          python -c "from fastapi.testclient import TestClient; from aegis.api import create_app; c = TestClient(create_app(default_sandbox_mode='docker')); assert c.get('/health').status_code == 200; r = c.post('/sandbox/self-test', json={'mode': 'docker'}); assert r.status_code == 200 and r.json()['passed'] is True; print('FastAPI + Docker sandbox smoke check PASSED:', r.json()['details'])"

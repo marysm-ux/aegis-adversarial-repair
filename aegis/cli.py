@@ -198,6 +198,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sbx_cmd.add_argument("--timeout", type=float, default=5.0, help="Self-test timeout in seconds (default: 5.0).")
     sbx_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
 
+    serve_cmd = sub.add_parser(
+        "serve",
+        help="Launch the Stage 3 FastAPI orchestration microservice with sliding-window rate limiting.",
+    )
+    serve_cmd.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    serve_cmd.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
+    serve_cmd.add_argument("--rate-limit", type=int, default=30, help="Max requests per window per client (default: 30).")
+    serve_cmd.add_argument("--window-sec", type=float, default=60.0, help="Rate limit sliding window in seconds (default: 60.0).")
+    _add_sandbox_args(serve_cmd)
+
     args = parser.parse_args(argv)
     if args.command == "scan":
         if not args.target.exists():
@@ -602,6 +612,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             and s2.safe_bypass_resistance_rate >= 1.0
         )
         return 0 if gate_ok else 1
+
+    if args.command == "serve":
+        import uvicorn
+        from aegis.api import create_app
+
+        api_app = create_app(
+            rate_limit_requests=args.rate_limit,
+            rate_limit_window_sec=args.window_sec,
+            default_sandbox_mode=args.sandbox,
+            sandbox_image=args.sandbox_image,
+        )
+        uvicorn.run(api_app, host=args.host, port=args.port)
+        return 0
 
     return 0
 
