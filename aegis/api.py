@@ -2,6 +2,7 @@ import ast
 import re
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
@@ -11,6 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from aegis.blue_agent import ASTPatchBackend, PatchBackend
+from aegis.jobs import AsyncJobManager, LoopJobSpec, QueueFullError, execute_loop_spec
 from aegis.llm_backend import AdversarialDemoBackend, FallbackPatchBackend, LLMPatchBackend
 from aegis.loop import AdversarialRepairLoop
 from aegis.ratelimit import RollingMetricsTracker, SlidingWindowRateLimiter
@@ -18,7 +20,7 @@ from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sandbox import create_sandbox
 from aegis.scanner import ASTSecurityScanner
 
-API_VERSION = "0.9.0"
+API_VERSION = "0.9.5"
 EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -110,26 +112,46 @@ def create_app(
     sandbox_image: str = "aegis-sandbox:latest",
     max_source_bytes: int = 200_000,
     clock: Callable[[], float] = time.monotonic,
+    job_workers: int = 2,
+    max_queued_jobs: int = 16,
+    max_retained_jobs: int = 200,
+    job_executor_fn: Callable[[LoopJobSpec], Dict[str, Any]] = execute_loop_spec,
 ) -> FastAPI:
-    app = FastAPI(
-        title="Aegis Adversarial Vulnerability Repair API",
-        version=API_VERSION,
-        description=(
-            "Orchestration microservice for static interprocedural taint discovery, "
-            "sandboxed Proof-of-Vulnerability verification, and multi-round Red-Blue self-healing."
-        ),
-    )
-
     limiter = SlidingWindowRateLimiter(
         max_requests=rate_limit_requests,
         window_sec=rate_limit_window_sec,
         clock=clock,
     )
     metrics = RollingMetricsTracker(window_size=50)
+    job_manager = AsyncJobManager(
+        num_workers=job_workers,
+        max_queue_size=max_queued_jobs,
+        max_retained_jobs=max_retained_jobs,
+        executor_fn=job_executor_fn,
+    )
     started_at = clock()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            job_manager.shutdown(wait=False)
+
+    app = FastAPI(
+        title="Aegis Adversarial Vulnerability Repair API",
+        version=API_VERSION,
+        description=(
+            "Orchestration microservice for static interprocedural taint discovery, "
+            "sandboxed Proof-of-Vulnerability verification, synchronous and async "
+            "multi-round Red-Blue self-healing."
+        ),
+        lifespan=lifespan,
+    )
 
     app.state.limiter = limiter
     app.state.metrics = metrics
+    app.state.job_manager = job_manager
     app.state.default_sandbox_mode = default_sandbox_mode
     app.state.sandbox_image = sandbox_image
     app.state.max_source_bytes = max_source_bytes
@@ -182,6 +204,7 @@ def create_app(
                 "max_requests": rate_limit_requests,
                 "window_sec": rate_limit_window_sec,
             },
+            "job_queue": job_manager.stats(),
             "uptime_sec": round(max(0.0, clock() - started_at), 3),
             "requests_served": snap.total_requests,
         }
@@ -318,6 +341,52 @@ def create_app(
                 }
                 for item in report.results
             ],
+        }
+
+    @app.post("/jobs/loop", status_code=202)
+    def submit_loop_job(payload: LoopRequest):
+        clean_source = _validate_source(payload.source, max_source_bytes)
+        safe_name = _sanitize_filename(payload.filename)
+        mode = payload.sandbox or default_sandbox_mode
+
+        spec = LoopJobSpec(
+            source=clean_source,
+            filename=safe_name,
+            backend=payload.backend,
+            max_rounds=payload.max_rounds,
+            timeout_sec=payload.timeout_sec,
+            sandbox_mode=mode,
+            sandbox_image=sandbox_image,
+        )
+        try:
+            snap = job_manager.submit_loop_job(spec)
+        except QueueFullError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": str(exc)},
+                headers={"Retry-After": "2"},
+            )
+
+        return {
+            "job_id": snap.job_id,
+            "status": snap.status.value,
+            "status_url": f"/jobs/{snap.job_id}",
+            "queue_stats": job_manager.stats(),
+        }
+
+    @app.get("/jobs")
+    def list_jobs(limit: int = 50) -> Dict[str, Any]:
+        clamped = max(1, min(limit, 200))
+        return job_manager.list_jobs(limit=clamped)
+
+    @app.get("/jobs/{job_id}")
+    def get_job_status(job_id: str) -> Dict[str, Any]:
+        snap = job_manager.get_job(job_id)
+        if snap is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return {
+            **asdict(snap),
+            "status": snap.status.value,
         }
 
     return app

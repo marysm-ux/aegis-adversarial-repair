@@ -1,0 +1,20 @@
+services:
+  aegis-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aegis-api:latest
+    container_name: aegis-api
+    ports:
+      - "8000:8000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    restart: unless-stopped
