@@ -18,6 +18,7 @@ from aegis.sarif import write_sarif
 from aegis.scanner import ASTSecurityScanner
 from aegis.slicer import VulnerableSliceExtractor
 from aegis.stage2_benchmark import Stage2BenchmarkEvaluator, render_markdown_scorecard
+from aegis.repo_audit import RepoAuditor, render_audit_markdown
 
 
 def _build_backend(name: str) -> PatchBackend:
@@ -207,6 +208,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     serve_cmd.add_argument("--rate-limit", type=int, default=30, help="Max requests per window per client (default: 30).")
     serve_cmd.add_argument("--window-sec", type=float, default=60.0, help="Rate limit sliding window in seconds (default: 60.0).")
     _add_sandbox_args(serve_cmd)
+
+    audit_cmd = sub.add_parser(
+        "audit",
+        help="Run Stage 3 repository-scale audit with .aegisignore pruning, inline suppressions, and optional PoV/repair.",
+    )
+    audit_cmd.add_argument("target", type=Path, help="Repository directory or Python file to audit.")
+    audit_cmd.add_argument("--no-ignore", action="store_true", help="Disable .aegisignore rules (still skips .git/venv).")
+    audit_cmd.add_argument("--verify-pov", action="store_true", help="Confirm active findings with Stage 2 Red Agent PoVs.")
+    audit_cmd.add_argument("--auto-repair", action="store_true", help="Run multi-round Red-Blue repair on active findings.")
+    audit_cmd.add_argument(
+        "--backend",
+        choices=["ast", "demo-adversarial", "llm", "llm-fallback"],
+        default="ast",
+        help="Patch backend when --auto-repair is enabled (default: ast).",
+    )
+    audit_cmd.add_argument("--max-rounds", type=int, default=3, help="Max repair rounds per finding (default: 3).")
+    audit_cmd.add_argument("--timeout", type=float, default=5.0, help="Per-harness timeout in seconds (default: 5.0).")
+    audit_cmd.add_argument("--sarif", type=Path, default=None, help="Optional SARIF 2.1.0 output path.")
+    audit_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON audit report path.")
+    audit_cmd.add_argument("--md-out", type=Path, default=None, help="Optional Markdown executive report path.")
+    audit_cmd.add_argument(
+        "--fail-on-high",
+        action="store_true",
+        help="Return exit code 1 if any unsuppressed HIGH/CRITICAL finding exists.",
+    )
+    _add_sandbox_args(audit_cmd)
 
     args = parser.parse_args(argv)
     if args.command == "scan":
@@ -624,6 +651,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sandbox_image=args.sandbox_image,
         )
         uvicorn.run(api_app, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "audit":
+        if not args.target.exists():
+            print(f"Error: audit target '{args.target}' does not exist.", file=sys.stderr)
+            return 2
+
+        sandbox = create_sandbox(args.sandbox, timeout_sec=args.timeout, image=args.sandbox_image)
+        backend = _build_backend(args.backend)
+        auditor = RepoAuditor(
+            respect_ignore=(not args.no_ignore),
+            verify_pov=args.verify_pov,
+            auto_repair=args.auto_repair,
+            backend=backend,
+            max_rounds=args.max_rounds,
+            timeout_sec=args.timeout,
+            sandbox=sandbox,
+        )
+        rep = auditor.audit_path(args.target)
+        print(
+            f"Aegis Repo Audit | Target: {args.target} | Files: {rep.files_scanned} "
+            f"(Ignored: {rep.files_ignored}, Parse Errors: {rep.parse_error_count}) | "
+            f"LOC: {rep.total_loc:,} ({rep.loc_per_sec:,.0f} LOC/s)"
+        )
+        print(
+            f"  Active Findings: {rep.total_findings} (Taint-Proven: {rep.taint_proven_findings}, "
+            f"High/Crit: {rep.high_or_critical_findings}) | Suppressed: {rep.suppressed_count} | "
+            f"PoV Confirmed: {rep.confirmed_exploits} | Repaired: {rep.repaired_count}"
+        )
+
+        if args.sarif is not None:
+            out = write_sarif(list(rep.findings), args.sarif)
+            print(f"SARIF 2.1.0 report written to: {out}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                **{k: v for k, v in asdict(rep).items() if k != "findings"},
+                "findings": [
+                    {
+                        **asdict(f),
+                        "severity": f.severity.value,
+                    }
+                    for f in rep.findings
+                ],
+            }
+            args.json_out.write_text(json.dumps(serialized, indent=2) + "\n", encoding="utf-8")
+            print(f"Audit JSON report written to: {args.json_out}")
+
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_audit_markdown(rep), encoding="utf-8")
+            print(f"Audit Markdown report written to: {args.md_out}")
+
+        if args.fail_on_high and rep.high_or_critical_findings > 0:
+            return 1
         return 0
 
     return 0

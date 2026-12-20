@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-scan:
-    name: Pytest, Stage 1-2 Benchmarks, Docker Sandbox, Containerized API & Load Test
+    name: Pytest (106), Stage 1-2 Benchmarks, Repo Audit, Docker Sandbox & FastAPI
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (97 tests)
+      - name: Run pytest suite (106 tests)
         run: pytest -v
 
       - name: Verify CLI interprocedural taint traces & SARIF 2.1.0 codeFlows
@@ -45,6 +45,12 @@ jobs:
 
       - name: Run Stage 2 End-to-End Adversarial Repair & Bypass Benchmark Gate
         run: python -m aegis.cli benchmark-stage2 benchmarks/vulnerable_samples --backend demo-adversarial --max-rounds 3 --min-convergence 0.99 --json-out reports/stage2_benchmark.json --md-out reports/stage2_scorecard.md
+
+      - name: Run Stage 3 Multi-File Repository Audit & Auto-Repair Gate
+        run: python -m aegis.cli audit benchmarks/real_world_mini_app --verify-pov --auto-repair --backend demo-adversarial --sarif reports/real_repo.sarif --json-out reports/real_repo_audit.json --md-out reports/real_repo_audit.md
+
+      - name: Run Stage 3 Dogfooding Self-Audit on aegis/ Package
+        run: python -m aegis.cli audit aegis --verify-pov --json-out reports/self_audit.json --md-out reports/self_audit.md
 
       - name: Run Stage 3 Concurrent API Load & Backpressure Stress Test
         run: python -m benchmarks.load_test_api --scan-requests 40 --scan-concurrency 8 --async-jobs 4 --json-out reports/load_test.json

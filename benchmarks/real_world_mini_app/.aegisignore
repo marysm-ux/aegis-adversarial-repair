@@ -1,0 +1,3 @@
+# Ignore auto-generated code and archived Python 2 legacy scripts
+generated/
+legacy_broken.py
