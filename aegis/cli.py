@@ -5,6 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from aegis import __version__
 from aegis.benchmark import Stage1BenchmarkEvaluator
 from aegis.blue_agent import ASTPatchBackend, BlueAgent, PatchBackend
 from aegis.bypass import AdversarialBypassEngine, BypassSuiteReport
@@ -53,6 +54,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="aegis",
         description="Aegis Adversarial Vulnerability Repair Agent — Discovery, PoV, Bypass, Loop & Sandbox CLI",
     )
+    parser.add_argument("--version", action="version", version=f"aegis {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     scan_cmd = sub.add_parser("scan", help="Scan a Python file or directory for vulnerabilities.")

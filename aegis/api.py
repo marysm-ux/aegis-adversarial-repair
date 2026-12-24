@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from aegis import __version__
 from aegis.blue_agent import ASTPatchBackend, PatchBackend
 from aegis.jobs import AsyncJobManager, LoopJobSpec, QueueFullError, execute_loop_spec
 from aegis.llm_backend import AdversarialDemoBackend, FallbackPatchBackend, LLMPatchBackend
@@ -20,7 +21,7 @@ from aegis.red_agent import PoVStatus, RedAgent
 from aegis.sandbox import create_sandbox
 from aegis.scanner import ASTSecurityScanner
 
-API_VERSION = "0.9.5"
+API_VERSION = __version__
 EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
