@@ -5,3 +5,5 @@ __pycache__/
 reports/
 *.sarif
 .env
+
+*.egg-info/
